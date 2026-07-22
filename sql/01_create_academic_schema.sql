@@ -10,7 +10,7 @@
 -- ============================================================================
 
 -- 실행 환경 확인
--- 데이터베이스 인코딩은 UTF8이어야 하며 로케일과 타임존은 프로젝트 정책과 일치해야 한다.
+-- 아래 조회문은 인코딩·로케일·타임존을 출력한다. 실행자는 결과가 운영 정책과 일치하는지 확인한다.
 SHOW server_encoding;
 SELECT datname,
        pg_encoding_to_char(encoding) AS database_encoding,
@@ -22,8 +22,8 @@ SHOW timezone;
 
 BEGIN;
 
--- 모든 테이블 이름 앞에 academic을 반복하지 않도록 검색 경로를 지정한다.
--- public은 PostgreSQL 기본 함수와 확장 객체를 찾기 위한 보조 경로로 유지한다.
+-- 테이블 이름 앞에 academic을 반복하지 않도록 첫 번째 검색 경로로 지정한다.
+-- public은 해당 스키마에 설치된 확장 객체를 함께 찾도록 두 번째 경로로 유지한다.
 CREATE SCHEMA IF NOT EXISTS academic AUTHORIZATION kimheeju;
 SET search_path TO academic, public;
 
@@ -46,8 +46,7 @@ CREATE TABLE departments (
 -- [2. 교수]
 -- 교수는 정확히 한 학과에 소속되므로 department_id를 NOT NULL FK로 둔다.
 -- 교수번호와 이메일은 외부에서 식별·검색하는 자연키이므로 각각 UNIQUE를 적용한다.
--- 직급과 재직 상태는 현재 범위가 작고 안정적이어서 CHECK로 제한한다.
--- 값별 설명이나 유효기간 관리가 필요해지면 Lookup 테이블로 분리할 수 있다.
+-- 직급과 재직 상태에는 아래 CHECK에 정의한 코드만 저장한다.
 CREATE TABLE professors (
     professor_id        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     professor_no        VARCHAR(20)  NOT NULL UNIQUE,
@@ -64,8 +63,6 @@ CREATE TABLE professors (
         FOREIGN KEY (department_id)
         REFERENCES departments (department_id)
         ON DELETE RESTRICT,
-    -- 값의 범위가 작고 변경 빈도가 낮아 CHECK로 관리한다.
-    -- 값의 변경이 잦아지면 professor_rank_types Lookup 테이블로 분리한다.
     CONSTRAINT chk_professors_rank
         CHECK (professor_rank IN ('FULL_TIME_LECTURER', 'ASSISTANT', 'ASSOCIATE', 'FULL')),
     CONSTRAINT chk_professors_status
@@ -75,6 +72,7 @@ CREATE TABLE professors (
 -- departments와 professors의 순환 참조는 두 테이블 생성 후 추가한다.
 -- SET NULL은 학과장 교수가 삭제되어도 학과 자체는 보존하기 위한 정책이다.
 -- UNIQUE는 한 명의 교수가 동시에 여러 학과의 학과장이 되는 것을 방지한다.
+-- 이 FK는 교수의 존재와 학과장 중복만 확인하며, 학과장과 소속 학과의 일치까지는 보장하지 않는다.
 ALTER TABLE departments
     ADD CONSTRAINT fk_departments_head_professor
     FOREIGN KEY (head_professor_id)
@@ -85,6 +83,7 @@ ALTER TABLE departments
 
 -- [3. 학생]
 -- 학생은 반드시 하나의 주전공 학과를 가지므로 primary_department_id는 NOT NULL이다.
+-- 이 컬럼은 현재 주전공을 바로 조회하기 위한 값이며, student_majors의 활성 주전공과의 일치까지는 보장하지 않는다.
 -- 지도교수는 배정되지 않을 수 있으므로 NULL을 허용하고, 교수 삭제 시 SET NULL로 처리한다.
 -- current_grade와 academic_status는 잘못된 범위·상태 입력을 CHECK로 차단한다.
 -- phone은 모든 학생에게 반드시 존재하는 정보가 아니므로 NULL을 허용한다.
@@ -111,7 +110,7 @@ CREATE TABLE students (
         ON DELETE SET NULL,
     CONSTRAINT chk_students_grade
         CHECK (current_grade BETWEEN 1 AND 4),
-    -- 학적 상태의 설명·유효기간 관리가 필요해지면 Lookup 테이블로 분리한다.
+    -- 학적 상태에는 재학·휴학·졸업·제적에 해당하는 네 코드만 저장한다.
     CONSTRAINT chk_students_status
         CHECK (academic_status IN ('ENROLLED', 'LEAVE', 'GRADUATED', 'EXPELLED'))
 );
@@ -121,6 +120,7 @@ CREATE TABLE students (
 -- 별도 student_major_id를 PK로 두어 한 학생의 전공 변경 이력을 개별 행으로 식별한다.
 -- 학생 삭제 시 개인 소유 이력도 함께 삭제하되, 사용 중인 학과 삭제는 RESTRICT한다.
 -- end_date가 start_date보다 빠른 잘못된 기간은 CHECK로 차단한다.
+-- 뒤에서 부분 고유 인덱스를 추가해 동일한 활성 전공의 중복과 활성 주전공 복수 등록을 차단한다.
 CREATE TABLE student_majors (
     student_major_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     student_id         BIGINT      NOT NULL,
@@ -181,12 +181,14 @@ CREATE TABLE courses (
 -- courses가 자기 자신과 N:M 관계를 맺는 교차 테이블이다.
 -- 두 FK의 조합을 PK로 사용해 같은 선수과목 관계가 중복 저장되는 것을 막는다.
 -- 직접 자기 자신을 선수과목으로 지정하는 경우는 CHECK로 차단한다.
--- 여러 단계를 거친 순환 관계는 한 행만 보는 CHECK로 판단할 수 없어 재귀 조회나 트리거가 필요하다.
+-- 현재 CHECK는 같은 과목을 직접 참조하는 경우만 차단한다.
+-- 여러 과목을 거쳐 다시 원래 과목으로 돌아오는 간접 순환은 이 DDL에서 차단하지 않는다.
 CREATE TABLE course_prerequisites (
     course_id               BIGINT        NOT NULL,
     prerequisite_course_id  BIGINT        NOT NULL,
     minimum_score           NUMERIC(5, 2) NOT NULL DEFAULT 60,
     created_at              TIMESTAMPTZ   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at              TIMESTAMPTZ   NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (course_id, prerequisite_course_id),
     CONSTRAINT fk_prerequisites_course
         FOREIGN KEY (course_id)
@@ -206,7 +208,7 @@ CREATE TABLE course_prerequisites (
 -- 연도와 정규·계절학기를 독립 엔터티로 관리해 분반·수강신청의 기준 기간으로 사용한다.
 -- 같은 연도와 학기 조합은 한 번만 생성되도록 복합 UNIQUE를 적용한다.
 -- 수강신청 기간과 수업 기간의 시작·종료 순서를 CHECK로 검증한다.
--- is_current가 TRUE인 학기를 하나만 허용하려면 TRUE 행만 대상으로 하는 부분 고유 인덱스가 필요하다.
+-- 뒤에서 부분 고유 인덱스를 추가해 현재 학기는 전체 데이터에서 하나만 허용한다.
 CREATE TABLE semesters (
     semester_id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     academic_year           SMALLINT    NOT NULL,
@@ -217,6 +219,7 @@ CREATE TABLE semesters (
     class_end_date          DATE        NOT NULL,
     is_current              BOOLEAN     NOT NULL DEFAULT FALSE,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_semesters_year_term
         UNIQUE (academic_year, term),
     CONSTRAINT chk_semesters_year
@@ -260,7 +263,7 @@ CREATE TABLE course_sections (
         CHECK (capacity > 0),
     CONSTRAINT chk_sections_delivery_mode
         CHECK (delivery_mode IN ('IN_PERSON', 'ONLINE', 'HYBRID')),
-    -- 강좌 상태 흐름이 복잡해지면 상태 Lookup 테이블과 전이 규칙으로 확장한다.
+    -- CHECK는 저장 가능한 강좌 상태만 제한하며, 상태가 바뀌는 순서까지는 보장하지 않는다.
     CONSTRAINT chk_sections_status
         CHECK (section_status IN ('PLANNED', 'OPEN', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'))
 );
@@ -268,13 +271,15 @@ CREATE TABLE course_sections (
 -- [9. 분반 담당 교수]
 -- 교수와 분반의 N:M 관계를 해소해 팀티칭과 주·공동 담당을 표현한다.
 -- 같은 교수가 같은 분반에 중복 배정되지 않도록 두 FK를 복합 PK로 사용한다.
--- responsibility_rate 합계 100% 규칙은 여러 행의 합계를 계산해야 하므로 CHECK가 아닌 트리거가 필요하다.
+-- 현재 CHECK는 교수별 담당 비율을 0 초과 100 이하로 제한한다.
+-- 분반별 담당 비율 합계가 100%인지는 이 DDL에서 검증하지 않는다.
 CREATE TABLE section_instructors (
     section_id          BIGINT        NOT NULL,
     professor_id        BIGINT        NOT NULL,
     instructor_role     VARCHAR(20)   NOT NULL,
     responsibility_rate NUMERIC(5, 2) NOT NULL,
     assigned_at         TIMESTAMPTZ   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMPTZ   NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (section_id, professor_id),
     CONSTRAINT fk_section_instructors_section
         FOREIGN KEY (section_id)
@@ -292,7 +297,7 @@ CREATE TABLE section_instructors (
 
 -- [10. 강의실]
 -- 건물명과 호실의 조합이 실제 강의실을 고유하게 식별하므로 복합 UNIQUE를 적용한다.
--- 분반 정원과 강의실 수용 인원의 비교는 두 테이블이 필요하므로 검증 JOIN으로 확인한다.
+-- 이 테이블은 강의실 수용 인원만 검증하며, 분반 정원과의 일치까지는 보장하지 않는다.
 -- 폐쇄된 강의실 이력을 보존하기 위해 삭제 대신 is_available을 사용한다.
 CREATE TABLE classrooms (
     classroom_id    BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -302,6 +307,7 @@ CREATE TABLE classrooms (
     classroom_type  VARCHAR(20)  NOT NULL,
     is_available    BOOLEAN      NOT NULL DEFAULT TRUE,
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uq_classrooms_building_room
         UNIQUE (building_name, room_number),
     CONSTRAINT chk_classrooms_capacity
@@ -312,8 +318,9 @@ CREATE TABLE classrooms (
 
 -- [11. 분반 시간표]
 -- 한 분반이 월·수처럼 여러 시간대를 가질 수 있으므로 course_sections와 1:N으로 분리한다.
--- day_of_week은 1~7, 수업 시작 시간은 종료 시간보다 빠르도록 CHECK를 적용한다.
--- 완전히 같은 분반 시간 행은 UNIQUE로 막되, 부분적으로 겹치는 시간대는 범위 배제 제약조건이 필요하다.
+-- day_of_week은 월요일 1부터 일요일 7까지 사용하며, 시작 시간은 종료 시간보다 빨라야 한다.
+-- 현재 UNIQUE는 한 분반의 완전히 같은 시간 행만 차단한다.
+-- 일부 시간이 겹치는 강의실 배정은 현재 제약조건으로 차단되지 않는다.
 -- 강의실 삭제는 과거 시간표 보존을 위해 RESTRICT한다.
 CREATE TABLE section_schedules (
     schedule_id    BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -323,6 +330,7 @@ CREATE TABLE section_schedules (
     start_time     TIME      NOT NULL,
     end_time       TIME      NOT NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_schedules_section
         FOREIGN KEY (section_id)
         REFERENCES course_sections (section_id)
@@ -344,7 +352,10 @@ CREATE TABLE section_schedules (
 -- 같은 학생의 동일 분반 중복 신청은 UNIQUE로 차단하고 재신청은 기존 행의 상태를 변경한다.
 -- 다른 학기의 새 분반에는 다시 신청할 수 있으므로 재수강 이력을 보존할 수 있다.
 -- 대기 상태일 때만 양수 대기 순번을 허용해 상태와 부가 데이터의 일관성을 보장한다.
--- 점수·등급 연결, 정원 초과, 선수과목 이수 여부는 다른 행·테이블 조회가 필요해 함수나 트리거로 검증한다.
+-- score와 letter_grade를 함께 보존해 성적 정책이 바뀌어도 당시 확정된 등급을 유지한다.
+-- is_retake는 조회 때마다 계산하지 않도록 저장하며, 이전 이수 내역과의 일치까지는 보장하지 않는다.
+-- 현재 제약조건은 한 신청 행의 상태·대기 순번·점수·등급 범위를 검증한다.
+-- 정원 초과와 선수과목 이수 여부처럼 다른 행을 조회해야 하는 규칙은 이 DDL에서 검증하지 않는다.
 CREATE TABLE enrollments (
     enrollment_id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     student_id          BIGINT        NOT NULL,
@@ -366,7 +377,7 @@ CREATE TABLE enrollments (
         ON DELETE RESTRICT,
     CONSTRAINT uq_enrollments_student_section
         UNIQUE (student_id, section_id),
-    -- CHECK는 허용 상태값을 제한하며, 상태 간 전환 순서는 OLD·NEW 값을 비교하는 트리거로 검증한다.
+    -- CHECK는 저장 가능한 상태값만 제한하며, 상태가 바뀌는 순서까지는 보장하지 않는다.
     CONSTRAINT chk_enrollments_status
         CHECK (enrollment_status IN ('ENROLLED', 'WAITLISTED', 'CANCELLED',
                                      'IN_PROGRESS', 'COMPLETED', 'FAILED')),
@@ -415,7 +426,32 @@ CREATE INDEX idx_section_schedules_classroom_id
 CREATE INDEX idx_enrollments_section_id
     ON enrollments (section_id);
 
+-- is_current가 TRUE인 행은 최대 하나만 저장되도록 부분 고유 인덱스를 적용한다.
+CREATE UNIQUE INDEX uq_semesters_single_current
+    ON semesters (is_current)
+    WHERE is_current = TRUE;
+
+-- 한 분반에는 주담당 교수를 최대 한 명만 배정하고 공동담당 교수는 여러 명 허용한다.
+CREATE UNIQUE INDEX uq_section_instructors_primary
+    ON section_instructors (section_id)
+    WHERE instructor_role = 'PRIMARY';
+
+-- 같은 분반의 대기 학생에게 동일한 대기 순번이 배정되지 않도록 제한한다.
+CREATE UNIQUE INDEX uq_enrollments_waitlist_position
+    ON enrollments (section_id, waitlist_position)
+    WHERE enrollment_status = 'WAITLISTED';
+
+-- 종료일이 없는 동일 전공이 중복 등록되지 않도록 활성 전공 조합에 고유성을 적용한다.
+CREATE UNIQUE INDEX uq_student_majors_active_assignment
+    ON student_majors (student_id, department_id, major_type)
+    WHERE end_date IS NULL;
+
+-- 종료일이 없는 주전공은 학생마다 최대 하나만 허용한다.
+CREATE UNIQUE INDEX uq_student_majors_active_primary
+    ON student_majors (student_id)
+    WHERE major_type = 'PRIMARY' AND end_date IS NULL;
+
 -- created_at은 DEFAULT로 자동 입력된다.
--- DEFAULT는 INSERT 시점에만 적용되므로 updated_at은 UPDATE문에서 now()로 갱신하거나 트리거로 자동화한다.
+-- 이 파일은 updated_at 자동 갱신 트리거를 정의하지 않는다. UPDATE문에서 updated_at = now()를 함께 실행한다.
 
 COMMIT;
